@@ -1,9 +1,9 @@
 # Claude Code Status Line
 
-> Standard status line for Oracle family — one command install
+> Compact, color-coded status line for Claude Code — one command install
 
 ```
-[miipan] 04/02 10:30 • 42%(126k/300k) t:7,234 • myproject master* • opus/low • 5h:23%⏐2h31m 7d:41%⏐4d12h05m
+[my-session] 04/02 10:30 • 42%(126k/300k) t:7,234 • myproject master* • opus/low • 5h:23%⏐2h31m 7d:41%⏐4d12h05m
 ```
 
 ## Install
@@ -14,26 +14,23 @@ curl -fsSL https://raw.githubusercontent.com/Siwatch-OhYeaH/claude-statusline/ma
 
 ## Features
 
-- **Context window** — color-coded usage (green/yellow/red)
+- **Context window** — color-coded usage (green <50%, yellow 50-79%, red >=80%)
 - **Tokens** — cumulative session total with commas
 - **Git branch** — current branch + dirty `*` marker
 - **Model** — opus/sonnet/haiku + effort level
-- **Rate limits** — 5h/7d usage + countdown to reset
-- **Tmux session** — Oracle name with character color
+- **Rate limits** — 5h/7d usage + countdown to reset (e.g. `5h:23%⏐2h31m`)
+- **Tmux session** — session name in light blue (customizable)
 - **Auto-compact aware** — adjusts context % for compact threshold
 
-## Oracle Colors
+## Customize session color
 
-| Oracle | Color |
-|--------|-------|
-| Miipan | #fdd835 yellow |
-| Cardinal | #ef5350 red |
-| Davinci | #ffab00 amber |
-| Himmel | #42a5f5 blue |
-| Lelouch | #7e57c2 purple |
-| Oda | #26a69a teal |
-| Sibyl | #78909c blue-grey |
-| Uemu | #ec407a pink |
+Default is light blue. To change, add to your `.zshrc`:
+
+```bash
+export STATUSLINE_SESSION_COLOR="\033[38;2;255;171;0m"  # amber
+```
+
+Use any RGB: `\033[38;2;R;G;Bm`
 
 ## Requirements
 

@@ -57,18 +57,9 @@ else ctx_color="\033[32m"; fi
 reset="\033[0m"
 model_color="\033[36m"
 
-# Oracle character colors (matching maw office)
-case "$tmux_session" in
-  miipan*)    session_color="\033[38;2;253;216;53m"  ;; # #fdd835 yellow
-  cardinal*)  session_color="\033[38;2;239;83;80m"   ;; # #ef5350 red
-  davinci*)   session_color="\033[38;2;255;171;0m"   ;; # #ffab00 amber
-  himmel*)    session_color="\033[38;2;66;165;245m"  ;; # #42a5f5 blue
-  lelouch*)   session_color="\033[38;2;126;87;194m"  ;; # #7e57c2 purple
-  oda*)       session_color="\033[38;2;38;166;154m"  ;; # #26a69a teal
-  sibyl*)     session_color="\033[38;2;120;144;156m" ;; # #78909c blue-grey
-  uemu*)      session_color="\033[38;2;236;64;122m"  ;; # #ec407a pink
-  *)          session_color="\033[35m"               ;; # default magenta
-esac
+# Session name color — default light blue
+# Customize: export STATUSLINE_SESSION_COLOR="\033[38;2;R;G;Bm" in .zshrc
+session_color="${STATUSLINE_SESSION_COLOR:-\033[38;2;66;165;245m}"  # light blue
 
 now=$(date '+%m/%d %H:%M')
 
