@@ -4,6 +4,11 @@
 
 set -euo pipefail
 
+if ! command -v jq &>/dev/null; then
+  echo "⚠️  jq is required. Install it first: sudo apt install jq (Linux) or brew install jq (macOS)"
+  exit 1
+fi
+
 GREEN='\033[0;32m'; CYAN='\033[0;36m'; NC='\033[0m'
 info() { echo -e "${GREEN}✓${NC} $*"; }
 
@@ -22,7 +27,8 @@ info "Script installed: $DEST"
 # Configure settings.json
 if [ -f "$SETTINGS" ]; then
   if ! grep -q 'statusLine' "$SETTINGS" 2>/dev/null; then
-    sed -i '$ s/}$/,\n  "statusLine": { "type": "command", "command": "bash '"$DEST"'" }\n}/' "$SETTINGS"
+    tmp=$(mktemp)
+    jq --arg cmd "bash $DEST" '. + {"statusLine": {"type": "command", "command": $cmd}}' "$SETTINGS" > "$tmp" && mv "$tmp" "$SETTINGS"
     info "Added statusLine to settings.json"
   else
     info "statusLine already in settings.json (skip)"

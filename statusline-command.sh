@@ -110,4 +110,4 @@ total=$((total_in + total_out))
 printf ' • %s' "$display_dir"
 [ -n "$branch" ] && printf ' %s' "$branch"
 printf ' • %b%s%b' "$model_color" "$model" "$reset"
-printf '%b' "$rate_str"
+printf '%b\n' "$rate_str"
