@@ -57,9 +57,23 @@ else ctx_color="\033[32m"; fi
 reset="\033[0m"
 model_color="\033[36m"
 
-# Session name color — default light blue
+# Session name color — auto-detect from oracle name, fallback to env or light blue
 # Customize: export STATUSLINE_SESSION_COLOR="\033[38;2;R;G;Bm" in .zshrc
-session_color="${STATUSLINE_SESSION_COLOR:-\033[38;2;66;165;245m}"  # light blue
+if [ -n "$STATUSLINE_SESSION_COLOR" ]; then
+  session_color="$STATUSLINE_SESSION_COLOR"
+else
+  case "$tmux_session" in
+    *miipan*)    session_color="\033[38;2;253;216;53m" ;;   # #fdd835 yellow
+    *cardinal*)  session_color="\033[38;2;220;20;60m" ;;    # #dc143c crimson
+    *davinci*)   session_color="\033[38;2;196;30;58m" ;;    # #c41e3a renaissance red
+    *himmel*)    session_color="\033[38;2;66;165;245m" ;;   # #42a5f5 blue
+    *lelouch*)   session_color="\033[38;2;124;77;255m" ;;   # #7c4dff violet
+    *oda*)       session_color="\033[38;2;244;197;66m" ;;   # #f4c542 straw hat
+    *sibyl*)     session_color="\033[38;2;0;230;118m" ;;    # #00e676 neon green
+    *uemu*)      session_color="\033[38;2;236;64;122m" ;;   # #ec407a pink
+    *)           session_color="\033[38;2;66;165;245m" ;;   # default light blue
+  esac
+fi
 
 now=$(date '+%m/%d %H:%M')
 
