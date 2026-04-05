@@ -21,6 +21,8 @@ elif echo "$model_lower" | grep -q 'sonnet'; then model="sonnet"
 elif echo "$model_lower" | grep -q 'haiku'; then model="haiku"
 else model="claude"; fi
 effort=$(echo "$input" | jq -r '.reasoning_effort // empty')
+[ -z "$effort" ] && effort=$(jq -r '.effortLevel // empty' "$cwd/.claude/settings.local.json" 2>/dev/null)
+[ -z "$effort" ] && effort=$(jq -r '.effortLevel // empty' "$cwd/.claude/settings.json" 2>/dev/null)
 [ -z "$effort" ] && effort=$(jq -r '.effortLevel // empty' ~/.claude/settings.json 2>/dev/null)
 [ -n "$effort" ] && model="${model}/${effort}"
 
