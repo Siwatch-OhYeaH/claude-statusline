@@ -1,129 +1,330 @@
 #!/bin/bash
-
-# Claude Code status line — context, tokens, branch, model, rate limits + countdown
-# Standard status line for Oracle family
-# Install: curl -fsSL https://raw.githubusercontent.com/Siwatch-OhYeaH/claude-statusline/master/install.sh | bash
+# Compact status line for Claude Code.
+# Reads status JSON from stdin and renders a colored status line.
+#
+# Lives on native ext4 (not /mnt/c): this runs every refreshInterval, and a
+# 9p/drvfs stall would otherwise freeze the prompt or blank the line entirely.
 
 input=$(cat)
 
-cwd=$(echo "$input" | jq -r '.workspace.current_dir // .cwd // "~"')
-model_display=$(echo "$input" | jq -r '.model.display_name // .model.id // "Claude"')
-pct=$(echo "$input" | jq -r '.context_window.used_percentage // 0' | cut -d. -f1)
-used_k=$(echo "$input" | jq -r '((.context_window.current_usage | .input_tokens + .cache_creation_input_tokens + .cache_read_input_tokens + .output_tokens) // 0) / 1000 | floor')
-max_k=$(echo "$input" | jq -r '(.context_window.context_window_size // 0) / 1000 | floor')
-total_in=$(echo "$input" | jq -r '(.context_window.total_input_tokens // 0)')
-total_out=$(echo "$input" | jq -r '(.context_window.total_output_tokens // 0)')
+# ---------- Colors (256-color ANSI, safe for dimmed themes) ----------
+RESET='\033[0m'
+LIGHT_BLUE='\033[38;5;117m'
+GREEN='\033[38;5;114m'
+YELLOW='\033[38;5;221m'
+ORANGE='\033[38;5;208m'
+RED='\033[38;5;203m'
+GRAY='\033[38;5;245m'
+TRACK='\033[38;5;238m'
+CLAUDE_ORANGE='\033[38;5;173m'
+# Deliberately outside the green→yellow→orange→red usage ramp: this signals a
+# pricing tier, not a fullness level, and must not be mistaken for either.
+LONG_CTX='\033[38;5;176m'
 
-# Model: opus/sonnet/haiku + effort
-model_lower=$(echo "$model_display" | tr '[:upper:]' '[:lower:]')
-if echo "$model_lower" | grep -q 'opus'; then model="opus"
-elif echo "$model_lower" | grep -q 'sonnet'; then model="sonnet"
-elif echo "$model_lower" | grep -q 'haiku'; then model="haiku"
-else model="claude"; fi
-effort=$(echo "$input" | jq -r '.effort.level // .reasoning_effort // empty')
-[ -z "$effort" ] && effort=$(jq -r '.effortLevel // empty' "$cwd/.claude/settings.local.json" 2>/dev/null)
-[ -z "$effort" ] && effort=$(jq -r '.effortLevel // empty' "$cwd/.claude/settings.json" 2>/dev/null)
-[ -z "$effort" ] && effort=$(jq -r '.effortLevel // empty' ~/.claude/settings.json 2>/dev/null)
-[ -n "$effort" ] && model="${model}/${effort}"
+# Repo-label color override, kept for compatibility with earlier releases:
+#   export STATUSLINE_SESSION_COLOR="\033[38;2;255;171;0m"   # amber
+[ -n "${STATUSLINE_SESSION_COLOR:-}" ] && LIGHT_BLUE="$STATUSLINE_SESSION_COLOR"
 
-# Directory: basename only
-display_dir=$(basename "$cwd")
+# ---------- Parse fields from stdin JSON ----------
+# One jq invocation emitting newline-separated values, rather than one process
+# per field — this runs on every refresh, so ~20 spawns per tick adds up.
+# Booleans go through tostring: jq's // treats `false` as empty otherwise.
+{
+  IFS= read -r MODEL
+  IFS= read -r EFFORT
+  IFS= read -r CWD
+  IFS= read -r GIT_WT
+  IFS= read -r WT_NAME
+  IFS= read -r WT_BRANCH
+  IFS= read -r REPO_OWNER
+  IFS= read -r REPO_NAME
+  IFS= read -r TOTAL_IN
+  IFS= read -r CTX_SIZE
+  IFS= read -r USED_PCT
+  IFS= read -r OVER_200K
+  IFS= read -r PR_NUM
+  IFS= read -r PR_STATE
+  IFS= read -r FIVE_PCT
+  IFS= read -r FIVE_RESET
+  IFS= read -r WEEK_PCT
+  IFS= read -r WEEK_RESET
+} <<EOF
+$(printf '%s' "$input" | jq -r '[
+  (.model.display_name // "model"),
+  (.effort.level // ""),
+  (.workspace.current_dir // .cwd // ""),
+  (.workspace.git_worktree // ""),
+  (.worktree.name // ""),
+  (.worktree.branch // ""),
+  (.workspace.repo.owner // ""),
+  (.workspace.repo.name // ""),
+  (.context_window.total_input_tokens // 0),
+  (.context_window.context_window_size // 0),
+  (.context_window.used_percentage // ""),
+  (.exceeds_200k_tokens | tostring),
+  (.pr.number // ""),
+  (.pr.review_state // ""),
+  (.rate_limits.five_hour.used_percentage // ""),
+  (.rate_limits.five_hour.resets_at // ""),
+  (.rate_limits.seven_day.used_percentage // ""),
+  (.rate_limits.seven_day.resets_at // "")
+] | .[]' 2>/dev/null)
+EOF
 
-# Git branch (no-lock) + dirty marker
-branch=""
-if git -C "$cwd" --no-optional-locks rev-parse --git-dir >/dev/null 2>&1; then
-  branch=$(git -C "$cwd" --no-optional-locks symbolic-ref --short HEAD 2>/dev/null \
-    || git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null)
-  if ! git -C "$cwd" --no-optional-locks diff-index --quiet HEAD -- 2>/dev/null; then
-    branch="${branch}*"
+# jq failing outright (malformed stdin) leaves every var empty, not just the
+# absent ones — keep a label so the line never renders as a bare separator.
+[ -z "$MODEL" ] && MODEL="model"
+
+# Bound every git call: on a stalled filesystem an unbounded call hangs the
+# whole status line, and with it the prompt.
+if command -v timeout >/dev/null 2>&1; then
+  git_q() { timeout 1s git --no-optional-locks "$@" 2>/dev/null; }
+else
+  git_q() { git --no-optional-locks "$@" 2>/dev/null; }
+fi
+
+# ---------- Repo identity + location ----------
+# Resolve the current worktree's top level and the main repo's root (shared
+# .git dir's parent) so the repo label holds even from a subfolder or a
+# linked worktree.
+GIT_TOPLEVEL=""
+MAIN_ROOT=""
+if [ -n "$CWD" ]; then
+  GIT_TOPLEVEL=$(git_q -C "$CWD" rev-parse --show-toplevel)
+  GIT_COMMON_DIR=$(git_q -C "$CWD" rev-parse --git-common-dir)
+  if [ -n "$GIT_COMMON_DIR" ]; then
+    case "$GIT_COMMON_DIR" in
+      /*) : ;;
+      *) GIT_COMMON_DIR="$CWD/$GIT_COMMON_DIR" ;;
+    esac
+    MAIN_ROOT=$(cd "$(dirname "$GIT_COMMON_DIR")" 2>/dev/null && pwd)
   fi
 fi
 
-# Tmux session name
-tmux_session=""
-[ -n "$TMUX" ] && tmux_session=$(tmux display-message -p '#S' 2>/dev/null)
-
-# Auto-compact adjustment
-compact_val=$(jq -r 'if .autoCompactEnabled == false then "false" else "true" end' ~/.claude.json 2>/dev/null)
-compact_pct=${CLAUDE_AUTOCOMPACT_PCT_OVERRIDE:-80}
-if [ "$compact_val" != "false" ] && [ "$max_k" -gt 0 ]; then
-  max_k=$((max_k * compact_pct / 100))
-  pct=$((used_k * 100 / max_k))
-fi
-
-# Context color
-if [ "$pct" -ge 80 ]; then ctx_color="\033[31m"
-elif [ "$pct" -ge 50 ]; then ctx_color="\033[33m"
-else ctx_color="\033[32m"; fi
-
-reset="\033[0m"
-model_color="\033[36m"
-
-# Session name color — auto-detect from oracle name, fallback to env or light blue
-# Customize: export STATUSLINE_SESSION_COLOR="\033[38;2;R;G;Bm" in .zshrc
-if [ -n "$STATUSLINE_SESSION_COLOR" ]; then
-  session_color="$STATUSLINE_SESSION_COLOR"
+# Repo label: the repo name from the origin remote when Claude Code supplies
+# it, else the repo root's folder name, else the cwd's. Deliberately without
+# the owner prefix — it's the same for every repo you own, so it costs width
+# without distinguishing anything.
+if [ -n "$REPO_NAME" ]; then
+  AGENT_NAME="$REPO_NAME"
+elif [ -n "$MAIN_ROOT" ]; then
+  AGENT_NAME=$(basename "$MAIN_ROOT")
+elif [ -n "$CWD" ]; then
+  AGENT_NAME=$(basename "$CWD")
 else
-  case "$tmux_session" in
-    *miipan*)    session_color="\033[38;2;253;216;53m" ;;   # #fdd835 yellow
-    *cardinal*)  session_color="\033[38;2;220;20;60m" ;;    # #dc143c crimson
-    *davinci*)   session_color="\033[38;2;196;30;58m" ;;    # #c41e3a renaissance red
-    *himmel*)    session_color="\033[38;2;66;165;245m" ;;   # #42a5f5 blue
-    *lelouch*)   session_color="\033[38;2;124;77;255m" ;;   # #7c4dff violet
-    *oda*)       session_color="\033[38;2;244;197;66m" ;;   # #f4c542 straw hat
-    *sibyl*)     session_color="\033[38;2;0;230;118m" ;;    # #00e676 neon green
-    *uemu*)      session_color="\033[38;2;236;64;122m" ;;   # #ec407a pink
-    *)           session_color="\033[38;2;66;165;245m" ;;   # default light blue
-  esac
+  AGENT_NAME="claude"
 fi
 
-now=$(date '+%m/%d %H:%M')
+# Location shows only what the repo label does NOT already convey: the path
+# *below* the repo root. At the root it collapses to empty and the whole
+# segment is dropped, instead of echoing the repo name a second time.
+SUBPATH=""
+if [ -n "$MAIN_ROOT" ] && [ -n "$CWD" ]; then
+  case "$CWD" in
+    "$MAIN_ROOT") SUBPATH="" ;;
+    "$MAIN_ROOT"/*) SUBPATH="${CWD#"$MAIN_ROOT"/}" ;;
+    *) SUBPATH=$(basename "$CWD") ;;
+  esac
+elif [ -n "$CWD" ]; then
+  # Not in a repo: the label is already the cwd's basename, so add nothing.
+  SUBPATH=""
+fi
 
-# Rate limits + countdown to reset
-rl_5h=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty')
-rl_5h_reset=$(echo "$input" | jq -r '.rate_limits.five_hour.resets_at // empty')
-rl_7d=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty')
-rl_7d_reset=$(echo "$input" | jq -r '.rate_limits.seven_day.resets_at // empty')
-now_epoch=$(date +%s)
+# Worktree label: only when CWD sits in a *linked* worktree (its toplevel
+# differs from the main repo root), so the display can call it out by name.
+WT_LABEL=""
+if [ -n "$GIT_TOPLEVEL" ] && [ -n "$MAIN_ROOT" ] && [ "$GIT_TOPLEVEL" != "$MAIN_ROOT" ]; then
+  WT_LABEL=$(basename "$GIT_TOPLEVEL")
+fi
 
-countdown() {
-  local resets_at="$1"
-  if [ -n "$resets_at" ] && [ "$resets_at" -gt "$now_epoch" ] 2>/dev/null; then
-    local remain=$((resets_at - now_epoch))
-    local h=$((remain / 3600)); local m=$(( (remain % 3600) / 60 ))
-    if [ "$h" -ge 24 ]; then
-      local d=$((h / 24)); h=$((h % 24))
-      printf '⏐%dd%dh%02dm' "$d" "$h" "$m"
-    else
-      printf '⏐%dh%02dm' "$h" "$m"
-    fi
+BRANCH=""
+if [ -n "$WT_BRANCH" ]; then
+  BRANCH="$WT_BRANCH"
+elif [ -n "$GIT_WT" ]; then
+  BRANCH="$GIT_WT"
+elif [ -n "$WT_NAME" ]; then
+  BRANCH="$WT_NAME"
+elif [ -n "$CWD" ]; then
+  BRANCH=$(git_q -C "$CWD" branch --show-current)
+fi
+
+PAREN=""
+if [ -n "$WT_LABEL" ] && [ -n "$BRANCH" ]; then
+  PAREN="${WT_LABEL}:${BRANCH}"
+elif [ -n "$WT_LABEL" ]; then
+  PAREN="$WT_LABEL"
+elif [ -n "$BRANCH" ]; then
+  PAREN="$BRANCH"
+fi
+
+LOCATION=""
+if [ -n "$SUBPATH" ] && [ -n "$PAREN" ]; then
+  LOCATION="${SUBPATH} ${GRAY}(${PAREN})${RESET}"
+elif [ -n "$SUBPATH" ]; then
+  LOCATION="$SUBPATH"
+elif [ -n "$PAREN" ]; then
+  LOCATION="${GRAY}(${PAREN})${RESET}"
+fi
+
+# ---------- Model / effort ----------
+# Drop a trailing "(… context)" qualifier: the context segment right next to
+# this already prints the window size, so the parenthetical is pure repetition
+# and costs ~12 columns.
+MODEL="${MODEL% (*context)}"
+MODEL_STR="${CLAUDE_ORANGE}${MODEL}${RESET}"
+[ -n "$EFFORT" ] && MODEL_STR="${MODEL_STR} ${CLAUDE_ORANGE}[${EFFORT}]${RESET}"
+
+# ---------- Context usage bar ----------
+CTX_STR=""
+if [ -n "$CTX_SIZE" ] && [ "$CTX_SIZE" != "0" ] && [ "$CTX_SIZE" != "null" ]; then
+  if [ -z "$USED_PCT" ] || [ "$USED_PCT" = "null" ]; then
+    USED_PCT=$(awk -v a="$TOTAL_IN" -v b="$CTX_SIZE" 'BEGIN{ if (b>0) printf "%.1f", (a/b)*100; else print 0 }')
+  fi
+
+  PCT_INT=$(awk -v p="$USED_PCT" 'BEGIN{v=int(p); if(v<0)v=0; if(v>100)v=100; print v}')
+
+  if [ "$PCT_INT" -ge 80 ]; then
+    CTX_COLOR="$RED"
+  elif [ "$PCT_INT" -ge 60 ]; then
+    CTX_COLOR="$ORANGE"
+  elif [ "$PCT_INT" -ge 30 ]; then
+    CTX_COLOR="$YELLOW"
+  else
+    CTX_COLOR="$GREEN"
+  fi
+
+  BAR_LEN=4
+  # Round to nearest segment, but guarantee at least 1 filled segment as soon as
+  # usage is > 0% — otherwise low single-digit usage rounds down to 0 filled
+  # segments and the whole bar renders in the dim track color with no accent
+  # color visible at all.
+  FILLED=$(awk -v p="$PCT_INT" -v len="$BAR_LEN" 'BEGIN{f=int((p*len)/100 + 0.5); if(p>0 && f<1) f=1; if(f>len) f=len; print f}')
+
+  # Battery-style bar: filled portion (usage, grows left→right) in the alert
+  # color, remaining portion in a dim track color — two-tone like a battery gauge.
+  FILL_BAR=""
+  i=1
+  while [ "$i" -le "$FILLED" ]; do
+    FILL_BAR="${FILL_BAR}█"
+    i=$((i + 1))
+  done
+  EMPTY_BAR=""
+  i=$((FILLED + 1))
+  while [ "$i" -le "$BAR_LEN" ]; do
+    EMPTY_BAR="${EMPTY_BAR}█"
+    i=$((i + 1))
+  done
+
+  BAR="${CTX_COLOR}${FILL_BAR}${RESET}${TRACK}${EMPTY_BAR}${RESET}"
+
+  # k below a million, M at or above it — 258k/1M rather than 258k/1000k.
+  # Provider-agnostic: a 500k or 2M window formats just as sensibly.
+  fmt_tokens() {
+    awk -v t="$1" 'BEGIN{
+      if (t >= 1000000) { v = t/1000000; if (v == int(v)) printf "%dM", v; else printf "%.1fM", v }
+      else printf "%dk", int(t/1000 + 0.5)
+    }'
+  }
+  IN_K=$(fmt_tokens "$TOTAL_IN")
+  MAX_K=$(fmt_tokens "$CTX_SIZE")
+
+  # Past 200k the long-context pricing tier kicks in. Recolor the token count
+  # rather than appending a glyph — costs zero columns, and a marker sitting
+  # flush against the window size read as part of it ("1M⁺") instead of as a
+  # property of the amount used.
+  TOK_COLOR="$CTX_COLOR"
+  [ "$OVER_200K" = "true" ] && TOK_COLOR="$LONG_CTX"
+
+  CTX_STR="${GRAY}Ctx${RESET} ${BAR} ${TOK_COLOR}${IN_K}/${MAX_K}${RESET}"
+fi
+
+# ---------- Open PR for the current branch ----------
+PR_STR=""
+if [ -n "$PR_NUM" ]; then
+  case "$PR_STATE" in
+    approved)          PR_MARK=" ${GREEN}✓${RESET}" ;;
+    changes_requested) PR_MARK=" ${RED}✗${RESET}" ;;
+    pending)           PR_MARK=" ${YELLOW}·${RESET}" ;;
+    draft)             PR_MARK=" ${GRAY}○${RESET}" ;;
+    *)                 PR_MARK="" ;;
+  esac
+  PR_STR="${GRAY}PR#${RESET}${PR_NUM}${PR_MARK}"
+fi
+
+# ---------- Rate limit usage (5h / 7d), when provided by Claude Code ----------
+color_for_pct() {
+  local p="$1"
+  local pi
+  pi=$(awk -v p="$p" 'BEGIN{v=int(p); if(v<0)v=0; print v}')
+  if [ "$pi" -ge 75 ]; then
+    printf '%s' "$RED"
+  elif [ "$pi" -ge 50 ]; then
+    printf '%s' "$YELLOW"
+  else
+    printf '%s' "$GREEN"
   fi
 }
 
-rate_str=""
-if [ -n "$rl_5h" ] || [ -n "$rl_7d" ]; then
-  if [ -n "$rl_5h" ]; then
-    rl5i=$(printf "%.0f" "$rl_5h")
-    if [ "$rl5i" -lt 50 ]; then rl5c="\033[32m"; elif [ "$rl5i" -lt 80 ]; then rl5c="\033[33m"; else rl5c="\033[31m"; fi
-    rl5="${rl5c}5h:${rl5i}%$(countdown "$rl_5h_reset")${reset}"
-  else rl5="5h:-"; fi
-  if [ -n "$rl_7d" ]; then
-    rl7i=$(printf "%.0f" "$rl_7d")
-    if [ "$rl7i" -lt 50 ]; then rl7c="\033[32m"; elif [ "$rl7i" -lt 80 ]; then rl7c="\033[33m"; else rl7c="\033[31m"; fi
-    rl7="${rl7c}7d:${rl7i}%$(countdown "$rl_7d_reset")${reset}"
-  else rl7="7d:-"; fi
-  rate_str=" • ${rl5} ${rl7}"
+# Normalize a resets_at value to epoch seconds. Claude Code sends epoch
+# seconds, but accept epoch-millis and ISO-8601 too so the countdown doesn't
+# silently vanish if the field's shape ever changes.
+to_epoch() {
+  local v="$1"
+  case "$v" in
+    *[!0-9]*) date -d "$v" +%s 2>/dev/null ;;
+    ????????????*) awk -v v="$v" 'BEGIN{printf "%d", v/1000}' ;;
+    *) printf '%s' "$v" ;;
+  esac
+}
+
+NOW_EPOCH=$(date +%s)
+
+# Seconds remaining until a reset, floored at 0 (a past timestamp means the
+# window already rolled over and we just haven't been handed fresh numbers).
+secs_left() {
+  local target
+  target=$(to_epoch "$1")
+  [ -z "$target" ] && return 1
+  awk -v t="$target" -v n="$NOW_EPOCH" 'BEGIN{d=t-n; if(d<0)d=0; printf "%d", d}'
+}
+
+RATE_STR=""
+if [ -n "$FIVE_PCT" ] && [ "$FIVE_PCT" != "null" ]; then
+  FIVE_COLOR=$(color_for_pct "$FIVE_PCT")
+  FIVE_PCT_INT=$(awk -v p="$FIVE_PCT" 'BEGIN{printf "%d", p}')
+  FIVE_LEFT_STR=""
+  if [ -n "$FIVE_RESET" ] && [ "$FIVE_RESET" != "null" ]; then
+    S=$(secs_left "$FIVE_RESET")
+    # 5h window: hour/minute remaining, e.g. "2h34m"
+    [ -n "$S" ] && FIVE_LEFT_STR="${GRAY}(⏳$(awk -v s="$S" 'BEGIN{printf "%dh%dm", int(s/3600), int((s%3600)/60)}'))${RESET}"
+  fi
+  RATE_STR="${FIVE_COLOR}5h:${FIVE_PCT_INT}%${RESET}${FIVE_LEFT_STR}"
 fi
 
-# Output
-if [ -n "$tmux_session" ]; then
-  printf '%b[%s]%b ' "$session_color" "$tmux_session" "$reset"
+if [ -n "$WEEK_PCT" ] && [ "$WEEK_PCT" != "null" ]; then
+  WEEK_COLOR=$(color_for_pct "$WEEK_PCT")
+  WEEK_PCT_INT=$(awk -v p="$WEEK_PCT" 'BEGIN{printf "%d", p}')
+  WEEK_LEFT_STR=""
+  if [ -n "$WEEK_RESET" ] && [ "$WEEK_RESET" != "null" ]; then
+    S=$(secs_left "$WEEK_RESET")
+    # 7d window: days/hours remaining, e.g. "3d12h"
+    [ -n "$S" ] && WEEK_LEFT_STR="${GRAY}(📅 $(awk -v s="$S" 'BEGIN{printf "%dd%dh", int(s/86400), int((s%86400)/3600)}'))${RESET}"
+  fi
+  # 5h and 7d are one logical group, so a plain space binds them tighter than
+  # the pipe that divides the top-level segments.
+  [ -n "$RATE_STR" ] && RATE_STR="${RATE_STR} "
+  RATE_STR="${RATE_STR}${WEEK_COLOR}7d:${WEEK_PCT_INT}%${RESET}${WEEK_LEFT_STR}"
 fi
-printf '%s • ' "$now"
-printf '%b%s%%(%sk/%sk)%b' "$ctx_color" "$pct" "$used_k" "$max_k" "$reset"
-total=$((total_in + total_out))
-[ "$total" -gt 0 ] && printf ' t:%s' "$(printf '%d' "$total" | sed ':a;s/\B[0-9]\{3\}$/,&/;ta')"
-printf ' • %s' "$display_dir"
-[ -n "$branch" ] && printf ' %s' "$branch"
-printf ' • %b%s%b' "$model_color" "$model" "$reset"
-printf '%b\n' "$rate_str"
+
+# ---------- Assemble ----------
+SEP=" ${GRAY}|${RESET} "
+
+OUT="${LIGHT_BLUE}${AGENT_NAME}${RESET}${SEP}${MODEL_STR}"
+[ -n "$CTX_STR" ]  && OUT="${OUT}${SEP}${CTX_STR}"
+[ -n "$RATE_STR" ] && OUT="${OUT}${SEP}${RATE_STR}"
+[ -n "$PR_STR" ]   && OUT="${OUT}${SEP}${PR_STR}"
+# Location goes last: least volatile field, so trailing it keeps the
+# model/context/rate-limit readouts at a stable position near the left edge.
+[ -n "$LOCATION" ] && OUT="${OUT}${SEP}${LOCATION}"
+
+printf "%b\n" "$OUT"
