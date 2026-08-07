@@ -279,13 +279,16 @@ to_epoch() {
 
 NOW_EPOCH=$(date +%s)
 
-# Seconds remaining until a reset, floored at 0 (a past timestamp means the
-# window already rolled over and we just haven't been handed fresh numbers).
+# Seconds remaining until a reset. Emits nothing — same as a missing field —
+# when the target is zero or already past, so callers hide the countdown
+# entirely. A rolled-over window has no countdown to show, and rendering it as
+# "0h0m" reads like "quota exhausted" when it means the opposite: the window
+# reset and the full allowance is available. Applies to both 5h and 7d.
 secs_left() {
   local target
   target=$(to_epoch "$1")
   [ -z "$target" ] && return 1
-  awk -v t="$target" -v n="$NOW_EPOCH" 'BEGIN{d=t-n; if(d<0)d=0; printf "%d", d}'
+  awk -v t="$target" -v n="$NOW_EPOCH" 'BEGIN{d=t-n; if(d<=0) exit 1; printf "%d", d}'
 }
 
 RATE_STR=""
